@@ -59,6 +59,11 @@ import yaml
 # These INFO-level messages appear when subprocess calls happen during Cloud Logging
 os.environ['GRPC_VERBOSITY'] = 'ERROR'
 os.environ['GRPC_TRACE'] = ''
+# Every child process here is exec'd immediately (subprocess.run), so gRPC's
+# fork handlers are not needed; when enabled they can abort the child between
+# fork and exec (seen as the base image builder exiting with -6 / SIGABRT).
+# Must be set before google.cloud.logging imports grpc.
+os.environ['GRPC_ENABLE_FORK_SUPPORT'] = '0'
 
 # Try to import Cloud Logging (optional dependency)
 try:
@@ -1655,7 +1660,9 @@ class ATDStartup:
             self._setup_docker()
 
             # Step 14: Auto-build base image if base_topology is set in ACCESS_INFO
-            self._auto_build_if_needed()
+            failed_steps = []
+            if not self._auto_build_if_needed():
+                failed_steps.append('base_image_build')
 
             # Ordering constraint: _auto_build_if_needed() may re-extract topology
             # files (topologies/*/files/apps/coder/coder.yaml etc.) which re-introduces
@@ -1693,13 +1700,20 @@ class ATDStartup:
             # Step 23: Enable password authentication for SSH
             self._enable_ssh_password_auth()
 
-            self.logger.info("ATD Startup completed successfully")
+            if failed_steps:
+                message = f"ATD Startup completed with errors: {', '.join(failed_steps)} failed"
+                self.logger.error(message)
+                severity, status = 'ERROR', 'failed_steps'
+            else:
+                message = "ATD Startup completed successfully"
+                self.logger.info(message)
+                severity, status = 'INFO', 'success'
 
-            # Log success to Cloud Logging
             self.cloud_logging.log_structured(
-                "ATD Startup completed successfully",
-                severity='INFO',
-                labels={'service': 'atd-startup', 'phase': 'complete', 'status': 'success'},
+                message,
+                severity=severity,
+                labels={'service': 'atd-startup', 'phase': 'complete', 'status': status,
+                        'failed_steps': ','.join(failed_steps)},
                 topology=self.access_info.topology if self.access_info else 'unknown',
                 lab_type=self.access_info.lab_type if self.access_info else 'unknown'
             )
@@ -1902,16 +1916,21 @@ class ATDStartup:
         self.docker_manager.compose_up()
         self.docker_manager.prune_images()
 
-    def _auto_build_if_needed(self) -> None:
+    BASE_BUILD_ATTEMPTS = 3
+    BASE_BUILD_RETRY_DELAY = 10
+
+    def _auto_build_if_needed(self) -> bool:
         """Auto-build base image if base_topology is set in ACCESS_INFO.
 
         When base_topology is present, runs the host-level base image builder
         to download CVP/EOS and create VMs. Skips if already built (flag file).
         When base_topology is absent, this is a no-op.
+
+        Returns False only when a needed build failed on every attempt.
         """
         base_topo = self.access_info.base_topology
         if not base_topo:
-            return
+            return True
 
         cvp_ver = self.access_info.cvp_version
         eos_ver = self.access_info.eos_version
@@ -1922,7 +1941,7 @@ class ATDStartup:
                 f"base_topology={base_topo} set but cvp ({cvp_ver}) or "
                 f"version ({eos_ver}) missing — skipping auto-build"
             )
-            return
+            return True
 
         flag_file = '/etc/atd/.base_build_complete'
         try:
@@ -1936,7 +1955,7 @@ class ATDStartup:
                         f"Base image already built for {base_topo} "
                         f"(CVP {cvp_ver}, EOS {eos_ver}) — skipping"
                     )
-                    return
+                    return True
         except Exception:
             pass
 
@@ -1946,39 +1965,52 @@ class ATDStartup:
         script = '/opt/atd/scripts/base_image_builder_host.py'
         if not os.path.exists(script):
             self.logger.error(f"Base image builder script not found at {script}")
-            return
+            return False
 
-        try:
-            cmd = [
-                'python3', script,
-                '--cvp-version', cvp_ver,
-                '--eos-version', eos_ver,
-                '--topology', base_topo,
-                '--eos-type', eos_type,
-                '--skip-update',
-                '--force',
-            ]
-            result = subprocess.run(
-                cmd, capture_output=False, text=True, timeout=7200
-            )
-
-            if result.returncode == 0:
-                self.logger.info("Base image build completed successfully")
-                with open(flag_file, 'w') as f:
-                    f.write(json.dumps({
-                        'topology': base_topo,
-                        'cvp': cvp_ver,
-                        'eos': eos_ver,
-                        'built_at': datetime.now().isoformat(),
-                    }))
-            else:
-                self.logger.error(
-                    f"Base image build failed with exit code {result.returncode}"
+        cmd = [
+            'python3', script,
+            '--cvp-version', cvp_ver,
+            '--eos-version', eos_ver,
+            '--topology', base_topo,
+            '--eos-type', eos_type,
+            '--skip-update',
+            '--force',
+        ]
+        for attempt in range(1, self.BASE_BUILD_ATTEMPTS + 1):
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=False, text=True, timeout=7200
                 )
-        except subprocess.TimeoutExpired:
-            self.logger.error("Base image build timed out after 2 hours")
-        except Exception as e:
-            self.logger.error(f"Base image build error: {e}")
+            except subprocess.TimeoutExpired:
+                self.logger.error("Base image build timed out after 2 hours")
+                return False
+            except Exception as e:
+                self.logger.error(f"Base image build error: {e}")
+                result = None
+
+            if result is not None and result.returncode == 0:
+                self.logger.info("Base image build completed successfully")
+                try:
+                    with open(flag_file, 'w') as f:
+                        f.write(json.dumps({
+                            'topology': base_topo,
+                            'cvp': cvp_ver,
+                            'eos': eos_ver,
+                            'built_at': datetime.now().isoformat(),
+                        }))
+                except Exception as e:
+                    self.logger.error(f"Failed to write {flag_file}: {e}")
+                return True
+
+            code = result.returncode if result is not None else 'n/a'
+            self.logger.error(
+                f"Base image build failed with exit code {code} "
+                f"(attempt {attempt}/{self.BASE_BUILD_ATTEMPTS})"
+            )
+            if attempt < self.BASE_BUILD_ATTEMPTS:
+                time.sleep(self.BASE_BUILD_RETRY_DELAY)
+
+        return False
 
     def _run_container_labs_setup(self) -> None:
         """Run container labs setup if present"""
