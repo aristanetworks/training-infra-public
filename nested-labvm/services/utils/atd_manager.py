@@ -1656,11 +1656,13 @@ class ATDStartup:
             # Step 12: Copy topology files
             self._copy_topology_files()
 
+            failed_steps = []
+
             # Step 13: Setup Docker containers
-            self._setup_docker()
+            if not self._setup_docker():
+                failed_steps.append('docker_compose_up')
 
             # Step 14: Auto-build base image if base_topology is set in ACCESS_INFO
-            failed_steps = []
             if not self._auto_build_if_needed():
                 failed_steps.append('base_image_build')
 
@@ -1892,8 +1894,11 @@ class ATDStartup:
         # Set ownership
         self.file_manager.set_ownership(self.config.arista_home, 'arista', 'arista', recursive=True)
 
-    def _setup_docker(self) -> None:
-        """Setup Docker containers"""
+    COMPOSE_UP_ATTEMPTS = 3
+    COMPOSE_UP_RETRY_DELAY = 10
+
+    def _setup_docker(self) -> bool:
+        """Setup Docker containers. Returns False if compose up failed on every attempt."""
         # Export user IDs for coder container
         os.environ['ArID'] = str(subprocess.run(['id', '-u', 'arista'], capture_output=True, text=True).stdout.strip())
         os.environ['ArGD'] = str(subprocess.run(['id', '-g', 'arista'], capture_output=True, text=True).stdout.strip())
@@ -1912,9 +1917,19 @@ class ATDStartup:
                 'us.gcr.io/atd-testdrivetraining-dev/atddocker_coder:1.0.2-path-finder'
             )
 
-        # Run docker compose
-        self.docker_manager.compose_up()
+        # Run docker compose (up -d --force-recreate is safe to repeat)
+        compose_ok = False
+        for attempt in range(1, self.COMPOSE_UP_ATTEMPTS + 1):
+            if self.docker_manager.compose_up():
+                compose_ok = True
+                break
+            self.logger.error(
+                f"Docker compose up failed (attempt {attempt}/{self.COMPOSE_UP_ATTEMPTS})"
+            )
+            if attempt < self.COMPOSE_UP_ATTEMPTS:
+                time.sleep(self.COMPOSE_UP_RETRY_DELAY)
         self.docker_manager.prune_images()
+        return compose_ok
 
     BASE_BUILD_ATTEMPTS = 3
     BASE_BUILD_RETRY_DELAY = 10
