@@ -66,6 +66,7 @@ services:
       - /home/arista/arista-dir/cvp:/home/arista/cvp:ro
       - /opt/atd:/opt/atd:ro
       - cvp_dir:/home/arista/CVP_DATA:rw
+      - /var/run/libvirt/libvirt-sock:/var/run/libvirt/libvirt-sock:ro
   gitconfigletsync:
     container_name: atd-gitconfigletsync
     image: us.gcr.io/atd-testdrivetraining-dev/atl_docker_gitconfigletsync:e02489e2
