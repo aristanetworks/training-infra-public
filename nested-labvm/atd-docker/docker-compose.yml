@@ -455,6 +455,7 @@ services:
     volumes:
       - /etc/atd:/etc/atd:ro
       - /opt/atd:/opt/atd:ro
+      - cvp_dir:/cvp_data:ro
     networks:
      - atd_nginx
 networks:
